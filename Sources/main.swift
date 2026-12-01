@@ -4,16 +4,18 @@ import CoreGraphics
 final class PetView: NSView {
     var image: NSImage?
     var facesLeft = true
-    var bounce: CGFloat = 0
+    var gaze = NSPoint.zero
+    var eyes: [NSPoint] = []
+    var tail: NSImage?
     var perched = false
     var onPress: (() -> Void)?
     var onDrag: (() -> Void)?
-    var onRelease: ((Int) -> Void)?
+    var onRelease: (() -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { onPress?() }
     override func mouseDragged(with event: NSEvent) { onDrag?() }
-    override func mouseUp(with event: NSEvent) { onRelease?(event.clickCount) }
+    override func mouseUp(with event: NSEvent) { onRelease?() }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let image else { return }
@@ -27,15 +29,29 @@ final class PetView: NSView {
         }
         let rect = perched
             ? NSRect(x: 0, y: 0, width: bounds.width, height: bounds.width * 2 / 3)
-            : bounds.insetBy(dx: 2, dy: 3).offsetBy(dx: 0, dy: bounce)
+            : bounds.insetBy(dx: 2, dy: 3)
         image.draw(in: rect)
+        tail?.draw(in: rect)
+        if gaze != .zero, let context = NSGraphicsContext.current?.cgContext {
+            let dx = gaze.x * (facesLeft ? 1 : -1)
+            for eye in eyes {
+                let center = CGPoint(x: rect.minX + eye.x * rect.width,
+                                     y: rect.maxY - eye.y * rect.height)
+                let patch = CGRect(x: center.x - 4.6, y: center.y - 5.2, width: 9.2, height: 10.4)
+                context.saveGState()
+                context.addEllipse(in: patch)
+                context.clip()
+                image.draw(in: rect.offsetBy(dx: dx * 1.8, dy: gaze.y * 1.65))
+                context.restoreGState()
+            }
+        }
         NSGraphicsContext.restoreGraphicsState()
     }
 }
 
 final class DesktopPet: NSObject, NSApplicationDelegate {
     enum Motion: String, CaseIterable {
-        case idle, walk, greet
+        case idle, walk
     }
 
     private let size: CGFloat = 152
@@ -48,20 +64,24 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private var hidden = false
     private var motion: Motion = .idle
     private var phase = 0.0
-    private var timeLeft = 0.8
     private var lastUpdate = ProcessInfo.processInfo.systemUptime
+    private var idleSince = ProcessInfo.processInfo.systemUptime
+    private var walkUntil = 0.0
     private var direction: CGFloat = -1
-    private var isWalking = false
-    private var greeted = false
-    private var greetingTime = 0.0
-    private var followDistance: CGFloat = 0
-    private enum Interaction: String, CaseIterable {
-        case jump, eat, perch
-    }
-
-    private var chewFrames: [NSImage] = []
-    private var interactionImages: [Interaction: NSImage] = [:]
-    private var interaction: (kind: Interaction, started: Double)?
+    private var tailPhase = 0.0
+    private var feedingSince: Double?
+    private var happyUntil = 0.0
+    private var spinSince: Double?
+    private var spinDirection = 1
+    private var lastMouse: NSPoint?
+    private var circleAngle: Double?
+    private var circleSweep = 0.0
+    private var circleSince = 0.0
+    private var swipeOrigin: NSPoint?
+    private var swipeDirection = 0
+    private var swipeReversals = 0
+    private var swipeSince = 0.0
+    private var poses: [String: [NSImage]] = [:]
     private var perchedWindow: (number: Int, relativeX: CGFloat)?
     private var nextWindowCheck = 0.0
     private var press: (mouse: NSPoint, origin: NSPoint)?
@@ -75,16 +95,14 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
                     .flatMap { NSImage(contentsOf: $0) }
             }
         }
-        for pose in Interaction.allCases {
-            interactionImages[pose] = Bundle.main.url(forResource: pose.rawValue, withExtension: "png")
-                .flatMap { NSImage(contentsOf: $0) }
+        for name in ["chew", "chew-tail", "perch-wag", "lift", "happy", "back"] {
+            poses[name] = (0..<8).compactMap { index in
+                Bundle.main.url(forResource: "\(name)-\(index)", withExtension: "png")
+                    .flatMap { NSImage(contentsOf: $0) }
+            }
         }
-        chewFrames = (0..<8).compactMap { index in
-            Bundle.main.url(forResource: "chew-\(index)", withExtension: "png")
-                .flatMap { NSImage(contentsOf: $0) }
-        }
-        guard frames.values.allSatisfy({ $0.count == 12 }), chewFrames.count == 8,
-              interactionImages.count == Interaction.allCases.count else {
+        guard frames.values.allSatisfy({ $0.count == 12 }),
+              poses.values.allSatisfy({ $0.count == 8 }) else {
             let alert = NSAlert()
             alert.messageText = "找不到完整的小狗动画"
             alert.informativeText = "请重新解压或构建应用。"
@@ -97,7 +115,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
                         backing: .buffered, defer: false)
         pet.onPress = { [weak self] in self?.startDrag() }
         pet.onDrag = { [weak self] in self?.dragPet() }
-        pet.onRelease = { [weak self] count in self?.finishDrag(clickCount: count) }
+        pet.onRelease = { [weak self] in self?.finishDrag() }
         panel.contentView = pet
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -108,7 +126,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         configureMenu()
         resetPosition()
-        render(.idle, delta: 0)
+        render(.idle, distance: 0)
         panel.orderFrontRegardless()
 
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged(_:)),
@@ -140,12 +158,14 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
 
     @objc private func togglePause(_ item: NSMenuItem) {
         paused.toggle()
+        stopWalking(at: ProcessInfo.processInfo.systemUptime)
         item.title = paused ? "继续散步" : "暂停散步"
     }
 
     @objc private func toggleVisibility(_ item: NSMenuItem) {
         hidden.toggle()
         press = nil
+        stopWalking(at: ProcessInfo.processInfo.systemUptime)
         item.title = hidden ? "显示小狗" : "隐藏小狗"
         if hidden {
             panel.orderOut(nil)
@@ -158,49 +178,22 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         if hidden, let item = status.menu?.items.first(where: { $0.action == #selector(toggleVisibility(_:)) }) {
             toggleVisibility(item)
         }
-        begin(.eat)
+        let now = ProcessInfo.processInfo.systemUptime
+        releasePerch()
+        spinSince = nil
+        happyUntil = 0
+        feedingSince = now
+        stopWalking(at: now)
     }
 
-    private func begin(_ kind: Interaction) {
-        guard !hidden else { return }
-        if pet.perched, let screen = visibleFrame {
-            let origin = panel.frame.origin
-            panel.setFrameOrigin(NSPoint(x: origin.x,
-                y: min(max(origin.y, screen.minY), max(screen.minY, screen.maxY - size))))
-        }
+    private func releasePerch() {
         perchedWindow = nil
         pet.perched = false
-        pet.facesLeft = true
-        isWalking = false
-        greeted = false
-        timeLeft = 1
-        let now = ProcessInfo.processInfo.systemUptime
-        interaction = (kind, now)
-        renderInteraction(at: now)
     }
 
-    @discardableResult
-    private func renderInteraction(at now: Double) -> Bool {
-        guard let action = interaction else { return false }
-        let jumping = action.kind == .jump
-        let duration = jumping ? 0.68 : 2.4
-        let progress = min(1, max(0, (now - action.started) / duration))
-        if progress >= 1 {
-            interaction = nil
-            settleUntil = now + 0.85
-            render(jumping ? .idle : .greet, delta: 0)
-            return false
-        }
-        if jumping {
-            pet.image = interactionImages[.jump]
-            pet.bounce = CGFloat(4 * progress * (1 - progress) * 18)
-        } else {
-            let chewPhase = (progress * 5).truncatingRemainder(dividingBy: 1)
-            pet.image = chewFrames[min(7, Int(chewPhase * 8))]
-            pet.bounce = 0
-        }
-        pet.needsDisplay = true
-        return true
+    private func stopWalking(at now: Double) {
+        walkUntil = 0
+        idleSince = now
     }
 
     @objc private func resetFromMenu(_ sender: Any?) { resetPosition() }
@@ -215,16 +208,14 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         guard let screen = visibleFrame else { return }
         let x = max(screen.minX, screen.maxX - size - 22)
         panel.setFrameOrigin(NSPoint(x: x, y: screen.minY - 7))
-        perchedWindow = nil
-        pet.perched = false
+        releasePerch()
         settleUntil = 0
-        interaction = nil
+        feedingSince = nil
+        spinSince = nil
+        happyUntil = 0
         press = nil
-        direction = -1
-        pet.facesLeft = true
-        isWalking = false
-        timeLeft = 0.8
-        greeted = false
+        stopWalking(at: ProcessInfo.processInfo.systemUptime)
+        render(.idle, distance: 0)
     }
 
     @objc private func tick(_ sender: Timer) {
@@ -232,79 +223,156 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let dt = min(now - lastUpdate, 0.07)
         lastUpdate = now
         guard !hidden, let screen = visibleFrame else { return }
+        if let target = perchedWindow, press == nil, now >= nextWindowCheck {
+            nextWindowCheck = now + 0.12
+            let window = desktopWindows().first { $0.number == target.number }
+            if window.map({ placeOnWindow($0.rect, relativeX: target.relativeX) }) != true {
+                releasePerch()
+                stopWalking(at: now)
+            }
+        }
+
         let frame = panel.frame
         let mouse = NSEvent.mouseLocation
-        let offsetX = mouse.x - frame.midX
+        let local = NSPoint(x: mouse.x - frame.minX, y: mouse.y - frame.minY)
+        let offset = NSPoint(x: local.x - size / 2, y: local.y - (pet.perched ? 67 : 98))
+        let distance = hypot(offset.x, offset.y)
+        let near = distance < 120
+        let divisor = max(26, distance)
+        let gazeTarget = near ? NSPoint(x: offset.x / divisor, y: offset.y / divisor) : .zero
+        pet.gaze.x += (gazeTarget.x - pet.gaze.x) * 0.42
+        pet.gaze.y += (gazeTarget.y - pet.gaze.y) * 0.42
+        let interacting = near || press != nil || now < happyUntil || spinSince != nil
+        tailPhase = (tailPhase + dt * (interacting ? 2.65 : 0.57)).truncatingRemainder(dividingBy: 1)
         panel.ignoresMouseEvents = press == nil && !interactiveArea.contains(mouse)
-        if press != nil || renderInteraction(at: now) { return }
-        if let target = perchedWindow {
-            if now >= nextWindowCheck {
-                nextWindowCheck = now + 0.12
-                if let window = desktopWindows().first(where: { $0.number == target.number }),
-                   placeOnWindow(window.rect, relativeX: target.relativeX) {
-                    return
+        if interacting { stopWalking(at: now) }
+
+        if press != nil {
+            if moved { show("lift", frame: tailFrame) }
+            else if pet.perched { show("perch-wag", frame: tailFrame) }
+            else { render(.idle, distance: 0) }
+            return
+        }
+        if let started = feedingSince, now - started < 2.4 {
+            let chewFrame = Int((now - started) * 15) % 8
+            show("chew", frame: chewFrame, wagFrame: tailFrame)
+            stopWalking(at: now)
+            return
+        }
+        feedingSince = nil
+        let previousMouse = lastMouse
+        lastMouse = mouse
+        if spinSince == nil {
+            recognizeGestures(local, mouseMoved: previousMouse != mouse, at: now)
+        }
+        if let started = spinSince {
+            let progress = (now - started) / 0.58
+            if progress < 2 {
+                let quarter = Int(progress * 4) % 4
+                let sideLeft = quarter == (spinDirection > 0 ? 1 : 3)
+                switch quarter {
+                case 1, 3: render(.walk, distance: CGFloat(dt * 70), facesLeft: sideLeft)
+                case 2: show("back", frame: tailFrame)
+                default: render(.idle, distance: 0)
                 }
-                perchedWindow = nil
-                pet.perched = false
-                settleUntil = now + 3
-            } else {
                 return
             }
+            spinSince = nil
+            stopWalking(at: now)
         }
-        if now < settleUntil {
-            render(motion == .greet ? .greet : .idle, delta: dt)
+        if now < happyUntil {
+            show("happy", frame: tailFrame)
             return
         }
-        let distance = hypot(offsetX, mouse.y - frame.midY)
-        // Hysteresis keeps the greeting stable when the pointer skirts its edge.
-        let near = distance < (greeted ? 142 : 119)
-        if near {
-            if !greeted {
-                greetingTime = 0
-                followDistance = 21
-            }
-            greeted = true
-            greetingTime += dt
-            if !paused && greetingTime > 0.48 && abs(offsetX) > 64 && followDistance > 0 {
-                pet.facesLeft = offsetX < 0
-                let step = min(CGFloat(dt) * 42, followDistance)
-                followDistance -= step
-                let distanceMoved = move(by: offsetX < 0 ? -step : step, within: screen)
-                render(distanceMoved > 0 ? .walk : .greet, delta: dt, distance: distanceMoved)
-            } else {
-                render(.greet, delta: dt)
-            }
+        if pet.perched {
+            show("perch-wag", frame: tailFrame)
+            return
+        }
+        if paused || interacting || now < settleUntil {
+            render(.idle, distance: 0)
             return
         }
 
-        if greeted {
-            greeted = false
-            isWalking = false
-            timeLeft = 0.75
+        if walkUntil != 0, now >= walkUntil { stopWalking(at: now) }
+        if walkUntil == 0, now - idleSince >= 15 {
+            walkUntil = now + Double.random(in: 2.4...4.2)
         }
-        if paused {
-            render(.idle, delta: dt)
+        guard walkUntil > now else {
+            render(.idle, distance: 0)
             return
         }
+        if frame.minX <= screen.minX { direction = 1 }
+        if frame.maxX >= screen.maxX { direction = -1 }
+        let travelled = move(by: direction * 48 * CGFloat(dt), within: screen)
+        render(travelled > 0 ? .walk : .idle, distance: travelled, facesLeft: direction < 0)
+    }
 
-        timeLeft -= dt
-        if timeLeft <= 0 {
-            isWalking.toggle()
-            timeLeft = isWalking ? Double.random(in: 2.0...4.7) : Double.random(in: 1.0...2.4)
-            if isWalking && Double.random(in: 0...1) < 0.22 {
-                direction *= -1
+    private var tailFrame: Int { min(7, Int(tailPhase * 8)) }
+
+    private func recognizeGestures(_ point: NSPoint, mouseMoved: Bool, at now: Double) {
+        let dx = point.x - size / 2
+        let dy = point.y - (pet.perched ? 65 : 82)
+        let radius = hypot(dx, dy)
+        if radius >= 12, radius <= 64, now - circleSince <= 1.5, let previous = circleAngle {
+            let angle = atan2(Double(dy), Double(dx))
+            let step = atan2(sin(angle - previous), cos(angle - previous))
+            if mouseMoved, abs(step) < 1.15 {
+                circleSweep += step
+            } else if mouseMoved {
+                circleSweep = 0
+                circleSince = now
             }
-        }
-        if isWalking {
-            let left = screen.minX
-            let right = max(left, screen.maxX - size)
-            if frame.minX <= left { direction = 1 }
-            if frame.minX >= right { direction = -1 }
-            pet.facesLeft = direction < 0
-            let distanceMoved = move(by: direction * 48 * CGFloat(dt), within: screen)
-            render(distanceMoved > 0 ? .walk : .idle, delta: dt, distance: distanceMoved)
+            circleAngle = angle
+            if abs(circleSweep) >= 4.9 {
+                let started = circleSweep > 0 ? 1 : -1
+                releasePerchForGesture()
+                spinDirection = started
+                spinSince = now
+                happyUntil = 0
+                circleAngle = nil
+                swipeOrigin = nil
+                return
+            }
         } else {
-            render(.idle, delta: dt)
+            circleAngle = radius >= 12 && radius <= 64 ? atan2(Double(dy), Double(dx)) : nil
+            circleSince = now
+            circleSweep = 0
+        }
+
+        let headY: CGFloat = pet.perched ? 88 : 116
+        guard abs(point.y - headY) <= 17, abs(dx) <= 62 else {
+            swipeOrigin = nil
+            return
+        }
+        guard let origin = swipeOrigin, now - swipeSince <= 0.82,
+              abs(point.y - origin.y) <= 16 else {
+            swipeOrigin = point
+            swipeSince = now
+            swipeReversals = 0
+            swipeDirection = 0
+            return
+        }
+        let displacement = point.x - origin.x
+        guard mouseMoved, abs(displacement) >= 16 else { return }
+        let sign = displacement > 0 ? 1 : -1
+        if swipeDirection != 0, sign != swipeDirection { swipeReversals += 1 }
+        swipeDirection = sign
+        swipeOrigin = point
+        if swipeReversals >= 2 {
+            releasePerchForGesture()
+            happyUntil = now + 1.35
+            swipeOrigin = nil
+            circleAngle = nil
+        }
+    }
+
+    private func releasePerchForGesture() {
+        guard pet.perched else { return }
+        releasePerch()
+        if let screen = visibleFrame {
+            let origin = panel.frame.origin
+            panel.setFrameOrigin(NSPoint(x: origin.x,
+                y: min(origin.y, max(screen.minY, screen.maxY - size))))
         }
     }
 
@@ -330,6 +398,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private func startDrag() {
         press = (NSEvent.mouseLocation, panel.frame.origin)
         moved = false
+        stopWalking(at: ProcessInfo.processInfo.systemUptime)
     }
 
     private func dragPet() {
@@ -339,25 +408,25 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let dy = mouse.y - press.mouse.y
         guard moved || hypot(dx, dy) >= 4 else { return }
         moved = true
-        interaction = nil
-        perchedWindow = nil
-        pet.perched = false
+        feedingSince = nil
+        happyUntil = 0
+        spinSince = nil
+        releasePerch()
         panel.setFrameOrigin(NSPoint(x: press.origin.x + dx, y: press.origin.y + dy))
-        render(.idle, delta: 0)
+        show("lift", frame: tailFrame)
     }
 
-    private func finishDrag(clickCount: Int) {
+    private func finishDrag() {
         guard press != nil else { return }
         press = nil
-        guard moved else {
-            if clickCount == 2 { begin(.jump) }
-            return
-        }
+        guard moved else { return }
         moved = false
-        isWalking = false
-        timeLeft = 0.8
-        greeted = false
-        settleUntil = ProcessInfo.processInfo.systemUptime + 3
+        let now = ProcessInfo.processInfo.systemUptime
+        stopWalking(at: now)
+        settleUntil = now + 0.25
+        circleAngle = nil
+        swipeOrigin = nil
+        render(.idle, distance: 0)
         let frame = panel.frame
         let supportY = frame.minY + 18
         for window in desktopWindows() {
@@ -379,7 +448,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     }
 
     private func placeOnWindow(_ rect: NSRect, relativeX: CGFloat) -> Bool {
-        guard let perchImage = interactionImages[.perch], rect.width >= size else { return false }
+        guard rect.width >= size else { return false }
         let x = min(max(rect.minX + rect.width * relativeX - size / 2, rect.minX), rect.maxX - size)
         let y = rect.maxY - size * 0.292
         let visible = NSScreen.screens.contains {
@@ -388,10 +457,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         guard visible else { return false }
         panel.setFrameOrigin(NSPoint(x: x, y: y))
         pet.perched = true
-        pet.facesLeft = true
-        pet.bounce = 0
-        pet.image = perchImage
-        pet.needsDisplay = true
+        show("perch-wag", frame: tailFrame)
         return true
     }
 
@@ -412,21 +478,40 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func render(_ next: Motion, delta: Double, distance: CGFloat = 0) {
+    private func show(_ pose: String, frame: Int, wagFrame: Int? = nil) {
+        pet.tail = wagFrame.flatMap { poses["chew-tail"]?[$0] }
+        pet.image = poses[pose]?[frame]
+        pet.facesLeft = true
+        switch pose {
+        case "perch-wag":
+            pet.eyes = [NSPoint(x: 0.208, y: 0.322), NSPoint(x: 0.326, y: 0.347)]
+        case "chew":
+            pet.eyes = [NSPoint(x: 0.372, y: 0.670), NSPoint(x: 0.530, y: 0.670)]
+        case "lift":
+            pet.eyes = [NSPoint(x: 0.407, y: 0.320), NSPoint(x: 0.541, y: 0.319)]
+        case "happy":
+            pet.eyes = [NSPoint(x: 0.370, y: 0.377), NSPoint(x: 0.517, y: 0.377)]
+        default:
+            pet.eyes = []
+        }
+        pet.needsDisplay = true
+    }
+
+    private func render(_ next: Motion, distance: CGFloat, facesLeft: Bool = true) {
+        pet.tail = nil
         if motion != next {
             motion = next
             phase = 0
         }
-        let increment: Double
-        switch motion {
-        case .idle: increment = delta * 0.6
-        case .walk: increment = Double(distance) / 22
-        case .greet: increment = delta * 1.8
+        if motion == .walk {
+            phase = (phase + Double(distance) / 22).truncatingRemainder(dividingBy: 1)
         }
-        phase = (phase + increment).truncatingRemainder(dividingBy: 1)
-        if motion != .walk { pet.facesLeft = true }
-        pet.image = frames[motion]?[Int(phase * 12)]
-        pet.bounce = motion == .walk ? CGFloat(abs(sin(phase * 2 * .pi)) * 2) : 0
+        let index = motion == .idle ? Int(tailPhase * 12) : Int(phase * 12)
+        pet.image = frames[motion]?[min(11, index)]
+        pet.facesLeft = motion == .idle || facesLeft
+        pet.eyes = motion == .idle
+            ? [NSPoint(x: 0.376, y: 0.373), NSPoint(x: 0.515, y: 0.373)]
+            : [NSPoint(x: 0.240, y: 0.317), NSPoint(x: 0.375, y: 0.341)]
         pet.needsDisplay = true
     }
 
