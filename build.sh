@@ -20,7 +20,7 @@ for arch in arm64 x86_64; do
 done
 xcrun lipo -create "$build_dir/arm64" "$build_dir/x86_64" \
   -output "$app/Contents/MacOS/BerneseDesktopPet"
-xcrun lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/BerneseDesktopPet"
+xcrun lipo "$app/Contents/MacOS/BerneseDesktopPet" -verify_arch arm64 x86_64
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ditto -c -k --keepParent "$app" dist/BerneseDesktopPet-mac.zip
