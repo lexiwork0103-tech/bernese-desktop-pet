@@ -8,12 +8,15 @@ final class PetView: NSView {
     var eyes: [NSPoint] = []
     var tail: NSImage?
     var hat: NSImage?
-    var scarf: NSImage?
+    var eatingHat: NSImage?
+    var usesEatingHat = false
+    var hatAngle: CGFloat = 0
+    var tailPivot = CGPoint.zero
+    var tailAngle: CGFloat = 0
+    var hatBakedIn = false
     var festive = false
     var headTop = CGPoint(x: 0.46, y: 0.16)
-    var neck = CGPoint(x: 0.46, y: 0.60)
     var headWidth: CGFloat = 0.40
-    var showsScarf = true
     var perched = false
     var onPress: (() -> Void)?
     var onDrag: (() -> Void)?
@@ -37,18 +40,24 @@ final class PetView: NSView {
         let rect = perched
             ? NSRect(x: 0, y: 0, width: bounds.width, height: bounds.width * 2 / 3)
             : bounds.insetBy(dx: 2, dy: 3)
+        if let tail, let context = NSGraphicsContext.current?.cgContext {
+            let pivot = CGPoint(x: rect.minX + tailPivot.x * rect.width,
+                                y: rect.maxY - tailPivot.y * rect.height)
+            context.saveGState()
+            context.translateBy(x: pivot.x, y: pivot.y)
+            context.rotate(by: tailAngle)
+            context.translateBy(x: -pivot.x, y: -pivot.y)
+            tail.draw(in: rect)
+            context.restoreGState()
+        }
         image.draw(in: rect)
-        tail?.draw(in: rect)
         if let context = NSGraphicsContext.current?.cgContext {
             for eye in eyes {
                 drawPupil(at: eye, in: rect, context: context)
             }
         }
-        if festive {
-            if showsScarf {
-                drawAccessory(scarf, at: neck, width: headWidth * 0.81, rise: 0.30, in: rect)
-            }
-            drawAccessory(hat, at: headTop, width: headWidth, rise: 0.06, in: rect)
+        if festive && !hatBakedIn {
+            drawHat(in: rect)
         }
         NSGraphicsContext.restoreGraphicsState()
     }
@@ -73,14 +82,21 @@ final class PetView: NSView {
         context.restoreGState()
     }
 
-    private func drawAccessory(_ image: NSImage?, at anchor: CGPoint, width fraction: CGFloat,
-                               rise: CGFloat, in rect: CGRect) {
-        guard let image else { return }
-        let width = rect.width * fraction
-        let height = width * image.size.height / image.size.width
-        let x = rect.minX + anchor.x * rect.width - width / 2
-        let y = min(rect.maxY - height, rect.maxY - anchor.y * rect.height - height * rise)
-        image.draw(in: CGRect(x: x, y: y, width: width, height: height))
+    private func drawHat(in rect: CGRect) {
+        guard let sprite = usesEatingHat ? eatingHat : hat,
+              let context = NSGraphicsContext.current?.cgContext else { return }
+        let width = rect.width * headWidth
+        let height = width * sprite.size.height / sprite.size.width
+        // The brim is left of center in the source art because the pom-pom extends right.
+        let brimCenter: CGFloat = usesEatingHat ? 0.43 : 0.40
+        let anchor = CGPoint(x: rect.minX + headTop.x * rect.width,
+                             y: rect.maxY - headTop.y * rect.height)
+        context.saveGState()
+        context.translateBy(x: anchor.x, y: anchor.y)
+        context.rotate(by: hatAngle)
+        sprite.draw(in: CGRect(x: -width * brimCenter, y: -height * 0.18,
+                               width: width, height: height))
+        context.restoreGState()
     }
 
 }
@@ -108,8 +124,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private var tailEnergy = 0.0
     private var feedingSince: Double?
     private var happyUntil = 0.0
-    private var spinSince: Double?
-    private var spinDirection = 1
+    private var wiggleSince: Double?
     private var lastMouse: NSPoint?
     private var swipeOrigin: NSPoint?
     private var swipeDirection = 0
@@ -124,30 +139,23 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         for mode in Motion.allCases {
-            frames[mode] = (0..<12).compactMap { index in
-                Bundle.main.url(forResource: "\(mode.rawValue)-\(index)", withExtension: "png")
-                    .flatMap { NSImage(contentsOf: $0) }
+            frames[mode] = loadFrames(mode.rawValue, count: 12)
+        }
+        let poseCounts = ["chew": 8, "chew-tail": 8, "perch-wag": 8, "lift": 8,
+                          "happy": 8, "pendulum-perch": 8, "wiggle": 27, "wiggle-santa": 27]
+        for (name, count) in poseCounts { poses[name] = loadFrames(name, count: count) }
+        for name in ["idle", "lift", "happy"] {
+            if let body = loadImage("pendulum-\(name)-body"),
+               let tail = loadImage("pendulum-\(name)-tail") {
+                poses["pendulum-" + name] = [body, tail]
             }
         }
-        for name in ["chew", "chew-tail", "perch-wag", "lift", "happy", "back"] {
-            poses[name] = (0..<8).compactMap { index in
-                Bundle.main.url(forResource: "\(name)-\(index)", withExtension: "png")
-                    .flatMap { NSImage(contentsOf: $0) }
-            }
-        }
-        for name in ["idle", "perch-wag", "lift", "happy", "back", "chew-tail", "walk"] {
-            poses["enthusiastic-" + name] = (0..<(name == "idle" || name == "walk" ? 12 : 8)).compactMap { index in
-                Bundle.main.url(forResource: "enthusiastic-\(name)-\(index)", withExtension: "png")
-                    .flatMap { NSImage(contentsOf: $0) }
-            }
-        }
-        pet.hat = Bundle.main.url(forResource: "santa-hat", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
-        pet.scarf = Bundle.main.url(forResource: "santa-scarf", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+        pet.hat = loadImage("santa-hat")
+        pet.eatingHat = loadImage("santa-hat-eating")
         pet.festive = UserDefaults.standard.bool(forKey: "christmasOutfit")
-        guard pet.hat != nil, pet.scarf != nil, frames.values.allSatisfy({ $0.count == 12 }),
-              poses.allSatisfy({ entry in
-                  entry.value.count == (["enthusiastic-idle", "enthusiastic-walk"].contains(entry.key) ? 12 : 8)
-              }) else {
+        guard pet.hat != nil, pet.eatingHat != nil, frames.values.allSatisfy({ $0.count == 12 }),
+              poseCounts.allSatisfy({ poses[$0.key]?.count == $0.value }),
+              ["idle", "lift", "happy"].allSatisfy({ poses["pendulum-" + $0]?.count == 2 }) else {
             let alert = NSAlert()
             alert.messageText = "找不到完整的小狗动画"
             alert.informativeText = "请重新解压或构建应用。"
@@ -177,10 +185,18 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged(_:)),
                                                name: NSApplication.didChangeScreenParametersNotification,
                                                object: nil)
-        let animationTimer = Timer(timeInterval: 1.0 / 30.0, target: self,
+        let animationTimer = Timer(timeInterval: 1.0 / 60.0, target: self,
                                    selector: #selector(tick(_:)), userInfo: nil, repeats: true)
         RunLoop.main.add(animationTimer, forMode: .common)
         timer = animationTimer
+    }
+
+    private func loadImage(_ name: String) -> NSImage? {
+        Bundle.main.url(forResource: name, withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+    }
+
+    private func loadFrames(_ name: String, count: Int) -> [NSImage] {
+        (0..<count).compactMap { loadImage("\(name)-\($0)") }
     }
 
     private func configureMenu() {
@@ -189,7 +205,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         for (title, action, key) in [
             ("暂停散步", #selector(togglePause(_:)), "p"),
-            ("圣诞套装", #selector(toggleOutfit(_:)), ""),
+            ("圣诞帽", #selector(toggleOutfit(_:)), ""),
             ("喂狗粮", #selector(feed(_:)), "f"),
             ("隐藏小狗", #selector(toggleVisibility(_:)), "h"),
             ("回到屏幕右下角", #selector(resetFromMenu(_:)), ""),
@@ -234,7 +250,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         }
         let now = ProcessInfo.processInfo.systemUptime
         releasePerch()
-        spinSince = nil
+        wiggleSince = nil
         happyUntil = 0
         feedingSince = now
         stopWalking(at: now)
@@ -265,7 +281,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         releasePerch()
         settleUntil = 0
         feedingSince = nil
-        spinSince = nil
+        wiggleSince = nil
         happyUntil = 0
         press = nil
         stopWalking(at: ProcessInfo.processInfo.systemUptime)
@@ -294,9 +310,10 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let near = distance < 120
         let divisor = max(26, distance)
         let gazeTarget = near ? NSPoint(x: offset.x / divisor, y: offset.y / divisor) : .zero
-        pet.gaze.x += (gazeTarget.x - pet.gaze.x) * 0.42
-        pet.gaze.y += (gazeTarget.y - pet.gaze.y) * 0.42
-        let interacting = near || press != nil || now < happyUntil || spinSince != nil
+        let gazeEase = CGFloat(1 - pow(0.58, dt * 30))
+        pet.gaze.x += (gazeTarget.x - pet.gaze.x) * gazeEase
+        pet.gaze.y += (gazeTarget.y - pet.gaze.y) * gazeEase
+        let interacting = near || press != nil || now < happyUntil || wiggleSince != nil
         tailEnergy += ((interacting ? 1 : 0) - tailEnergy) * min(1, dt * 14)
         tailPhase = (tailPhase + dt * (0.57 + 1.85 * tailEnergy)).truncatingRemainder(dividingBy: 1)
         panel.ignoresMouseEvents = press == nil && !interactiveArea.contains(mouse)
@@ -317,22 +334,19 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         feedingSince = nil
         let previousMouse = lastMouse
         lastMouse = mouse
-        if spinSince == nil {
+        if wiggleSince == nil {
             recognizeGestures(local, mouseMoved: previousMouse != mouse, at: now)
         }
-        if let started = spinSince {
-            let progress = (now - started) / 0.58
-            if progress < 2 {
-                let quarter = Int(progress * 4) % 4
-                let sideLeft = quarter == (spinDirection > 0 ? 1 : 3)
-                switch quarter {
-                case 1, 3: render(.walk, distance: CGFloat(dt * 70), facesLeft: sideLeft)
-                case 2: show("back", frame: tailFrame)
-                default: render(.idle, distance: 0)
-                }
+        if let started = wiggleSince {
+            let elapsed = now - started
+            if elapsed < 1.26 {
+                let milliseconds = Int(elapsed * 1000) % 630
+                let offset = milliseconds % 70
+                let frame = (milliseconds / 70) * 3 + (offset < 20 ? 0 : offset < 40 ? 1 : 2)
+                show(pet.festive ? "wiggle-santa" : "wiggle", frame: frame)
                 return
             }
-            spinSince = nil
+            wiggleSince = nil
             stopWalking(at: now)
         }
         if now < happyUntil {
@@ -436,7 +450,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         moved = true
         feedingSince = nil
         happyUntil = 0
-        spinSince = nil
+        wiggleSince = nil
         releasePerch()
         panel.setFrameOrigin(NSPoint(x: press.origin.x + dx, y: press.origin.y + dy))
         show("lift", frame: tailFrame)
@@ -449,8 +463,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             if clickCount == 2 {
                 releasePerchForGesture()
                 let now = ProcessInfo.processInfo.systemUptime
-                spinSince = now
-                spinDirection *= -1
+                wiggleSince = now
                 feedingSince = nil
                 happyUntil = 0
                 swipeOrigin = nil
@@ -516,26 +529,38 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     }
 
     private func show(_ pose: String, frame: Int, wagFrame: Int? = nil) {
-        let prefix = tailEnergy > 0.5 ? "enthusiastic-" : ""
-        pet.tail = wagFrame.flatMap { poses[prefix + "chew-tail"]?[$0] }
-        pet.image = poses[(pose == "chew" ? "" : prefix) + pose]?[frame]
-        pet.headTop = CGPoint(x: 0.46, y: 0.19)
-        pet.neck = CGPoint(x: 0.46, y: 0.61)
-        pet.headWidth = 0.39
-        pet.showsScarf = pose != "back"
+        let activeWag = tailEnergy > 0.5
+        let animation = pose == "perch-wag" && activeWag ? "pendulum-perch" : pose
+        pet.image = poses[animation]?[frame]
+        pet.tail = nil
+        pet.hatBakedIn = pose == "wiggle" || pose == "wiggle-santa"
+        pet.usesEatingHat = pose == "chew"
+        pet.hatAngle = 0
+        pet.headTop = CGPoint(x: 0.474, y: 0.15)
+        pet.headWidth = 0.40
         pet.facesLeft = true
         switch pose {
         case "perch-wag":
-            pet.headTop = CGPoint(x: 0.29, y: 0.12)
-            pet.neck = CGPoint(x: 0.28, y: 0.51)
+            pet.headTop = CGPoint(x: 0.267, y: 0.22)
+            pet.hatAngle = -.pi / 18
             pet.eyes = [NSPoint(x: 0.208, y: 0.322), NSPoint(x: 0.326, y: 0.347)]
         case "chew":
-            pet.headTop = CGPoint(x: 0.45, y: 0.32)
-            pet.showsScarf = false
+            pet.headTop = CGPoint(x: 0.451, y: 0.338)
             pet.eyes = [NSPoint(x: 0.372, y: 0.670), NSPoint(x: 0.530, y: 0.670)]
+            if activeWag {
+                pet.tail = poses["chew-tail"]?.first
+                pet.tailPivot = CGPoint(x: 326.0 / 424, y: 342.0 / 424)
+                pet.tailAngle = pendulumAngle
+            } else if let wagFrame {
+                pet.tail = poses["chew-tail"]?[wagFrame]
+                pet.tailAngle = 0
+            }
         case "lift":
+            if activeWag { usePendulum("lift", x: 276, y: 320) }
             pet.eyes = [NSPoint(x: 0.407, y: 0.320), NSPoint(x: 0.541, y: 0.319)]
         case "happy":
+            pet.headTop = CGPoint(x: 0.445, y: 0.185)
+            if activeWag { usePendulum("happy", x: 285, y: 351) }
             pet.eyes = []
         default:
             pet.eyes = []
@@ -543,8 +568,22 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         pet.needsDisplay = true
     }
 
+    private var pendulumAngle: CGFloat {
+        CGFloat((sin(tailPhase * 2 * Double.pi) * 22 + 6) * Double.pi / 180)
+    }
+
+    private func usePendulum(_ pose: String, x: CGFloat, y: CGFloat) {
+        guard let layers = poses["pendulum-" + pose] else { return }
+        pet.image = layers[0]
+        pet.tail = layers[1]
+        pet.tailPivot = CGPoint(x: x / 424, y: y / 424)
+        pet.tailAngle = pendulumAngle
+    }
+
     private func render(_ next: Motion, distance: CGFloat, facesLeft: Bool = true) {
         pet.tail = nil
+        pet.hatBakedIn = false
+        pet.usesEatingHat = false
         if motion != next {
             motion = next
             phase = 0
@@ -553,12 +592,11 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             phase = (phase + Double(distance) / 22).truncatingRemainder(dividingBy: 1)
         }
         let index = motion == .idle ? Int(tailPhase * 12) : Int(phase * 12)
-        let frame = min(11, index)
-        pet.image = tailEnergy > 0.5 ? poses["enthusiastic-" + motion.rawValue]?[frame] : frames[motion]?[frame]
-        pet.headTop = motion == .idle ? CGPoint(x: 0.45, y: 0.18) : CGPoint(x: 0.32, y: 0.12)
-        pet.neck = motion == .idle ? CGPoint(x: 0.45, y: 0.58) : CGPoint(x: 0.27, y: 0.51)
+        pet.image = frames[motion]?[min(11, index)]
+        if motion == .idle && tailEnergy > 0.5 { usePendulum("idle", x: 285, y: 351) }
+        pet.headTop = motion == .idle ? CGPoint(x: 0.445, y: 0.185) : CGPoint(x: 0.308, y: 0.152)
         pet.headWidth = 0.41
-        pet.showsScarf = true
+        pet.hatAngle = motion == .walk ? -.pi / 18 : 0
         pet.facesLeft = motion == .idle || facesLeft
         pet.eyes = motion == .idle
             ? [NSPoint(x: 0.376, y: 0.373), NSPoint(x: 0.515, y: 0.373)]
