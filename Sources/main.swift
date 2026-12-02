@@ -3,6 +3,7 @@ import CoreGraphics
 
 final class PetView: NSView {
     var image: NSImage?
+    var sleepElapsed: Double?
     var facesLeft = true
     var gaze = NSPoint.zero
     var eyes: [NSPoint] = []
@@ -75,6 +76,21 @@ final class PetView: NSView {
             drawHat(in: rect)
         }
         NSGraphicsContext.restoreGraphicsState()
+        if let elapsed = sleepElapsed {
+            for index in 0..<3 {
+                let phase = ((elapsed + Double(index) * 0.52) / 1.75)
+                    .truncatingRemainder(dividingBy: 1)
+                let opacity = min(1, min(phase * 7, (1 - phase) * 5))
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: CGFloat(9 + phase * 5), weight: .semibold),
+                    .foregroundColor: NSColor(calibratedRed: 0.49, green: 0.36, blue: 0.68,
+                                              alpha: CGFloat(opacity * 0.9))
+                ]
+                ("Z" as NSString).draw(at: NSPoint(x: bounds.width * 0.28 - CGFloat(phase * 19),
+                                                  y: bounds.height * 0.50 + CGFloat(phase * 29)),
+                                       withAttributes: attributes)
+            }
+        }
 
     }
 
@@ -180,6 +196,8 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private var swipeReversals = 0
     private var swipeSince = 0.0
     private var poses: [String: [NSImage]] = [:]
+    private enum DockEdge: String { case bottom, left, right }
+    private var perchedDock: (display: CGDirectDisplayID, edge: DockEdge, fraction: CGFloat)?
     private var perchedWindow: (number: Int, relativeX: CGFloat)?
     private var nextWindowCheck = 0.0
     private var press: (mouse: NSPoint, origin: NSPoint)?
@@ -191,6 +209,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private var runTarget: CGFloat?
     private var lastInteraction = ProcessInfo.processInfo.systemUptime
     private var yawnSince: Double?
+    private var sleepSince: Double?
     private var yawnExpression: NSImage?
     private var sadExpression: NSImage?
     private var perchedSadExpression: NSImage?
@@ -204,7 +223,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             frames[mode] = loadFrames(mode.rawValue, count: mode == .run ? 6 : 12)
         }
         let poseCounts = ["chew": 8, "chew-tail": 8, "perch-wag": 8, "lift": 8,
-                          "happy": 8, "belly": 16, "pendulum-perch": 8, "wiggle": 27, "wiggle-santa": 27]
+                          "happy": 8, "sleep": 24, "belly": 16, "pendulum-perch": 8, "wiggle": 27, "wiggle-santa": 27]
         for (name, count) in poseCounts { poses[name] = loadFrames(name, count: count) }
         for name in ["idle", "lift", "happy"] {
             if let body = loadImage("pendulum-\(name)-body"),
@@ -380,10 +399,13 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private func recordInteraction(at now: Double) {
         lastInteraction = now
         yawnSince = nil
+        sleepSince = nil
     }
 
     private func releasePerch() {
         perchedWindow = nil
+        perchedDock = nil
+        panel.level = .floating
         pet.perched = false
     }
 
@@ -436,6 +458,17 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             }
         }
 
+        if let target = perchedDock, press == nil, now >= nextWindowCheck {
+            nextWindowCheck = now + 0.20
+            if let display = NSScreen.screens.first(where: { displayID($0) == target.display }),
+               dockEdge(on: display) == target.edge {
+                placeOnDock(display, edge: target.edge, fraction: target.fraction)
+            } else {
+                releasePerch()
+                stopWalking(at: now)
+            }
+        }
+
         if let click = pendingClick, now >= click.deadline, press == nil, !pet.isRightPressed {
             pendingClick = nil
             startClickAction(right: click.right, double: false, at: now)
@@ -447,6 +480,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let offset = NSPoint(x: local.x - size / 2, y: local.y - (pet.perched ? 67 : 98))
         let distance = hypot(offset.x, offset.y)
         let near = distance < 120
+        if near && sleepSince != nil { recordInteraction(at: now) }
         if near && (lastMouse != mouse || press != nil || pet.isRightPressed) &&
             now >= runUntil && now >= commandedWalkUntil {
             recordInteraction(at: now)
@@ -516,6 +550,16 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             show("perch-wag", frame: tailFrame)
             return
         }
+        if let started = sleepSince {
+            let elapsed = now - started
+            if elapsed < 12 {
+                show("sleep", frame: Int(elapsed * 8) % 24)
+                pet.sleepElapsed = elapsed
+                return
+            }
+            sleepSince = nil
+            stopWalking(at: now)
+        }
         if let started = yawnSince {
             if now - started < 1.25 {
                 render(.idle, distance: 0)
@@ -532,7 +576,14 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let left = screen.minX
         let right = max(left, screen.maxX - size)
         if walkTarget == nil, now - idleSince >= 15 {
-            if paused || Bool.random() {
+            let choice = Int.random(in: 0...2)
+            if choice == 0 {
+                sleepSince = now
+                show("sleep", frame: 0)
+                pet.sleepElapsed = 0
+                return
+            }
+            if paused || choice == 1 {
                 yawnSince = now
                 render(.idle, distance: 0)
                 return
@@ -730,6 +781,14 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         render(.idle, distance: 0)
         let frame = panel.frame
         let supportY = frame.minY + 18
+        if let dock = dockAtDrop(frame: frame, mouse: NSEvent.mouseLocation) {
+            perchedDock = (displayID(dock.screen), dock.edge, dock.fraction)
+            panel.level = .statusBar
+            placeOnDock(dock.screen, edge: dock.edge, fraction: dock.fraction)
+            nextWindowCheck = 0
+            show("perch-wag", frame: tailFrame)
+            return
+        }
         for window in desktopWindows() {
             let rect = window.rect
             guard rect.width >= size, abs(rect.maxY - supportY) <= 38,
@@ -746,6 +805,62 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
                 x: min(max(frame.minX, screen.minX), max(screen.minX, screen.maxX - size)),
                 y: min(max(frame.minY, screen.minY), max(screen.minY, screen.maxY - size))))
         }
+    }
+
+    private func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+
+    private func dockEdge(on screen: NSScreen) -> DockEdge? {
+        let frame = screen.frame
+        let work = screen.visibleFrame
+        if work.minY - frame.minY > 8 { return .bottom }
+        if work.minX - frame.minX > 8 { return .left }
+        if frame.maxX - work.maxX > 8 { return .right }
+        // With auto-hide, the Dock may reserve no usable area.
+        guard displayID(screen) == CGMainDisplayID(),
+              let defaults = UserDefaults(suiteName: "com.apple.dock"),
+              defaults.bool(forKey: "autohide") else { return nil }
+        return DockEdge(rawValue: defaults.string(forKey: "orientation") ?? "bottom")
+    }
+
+    private func dockAtDrop(frame: NSRect, mouse: NSPoint) -> (screen: NSScreen, edge: DockEdge, fraction: CGFloat)? {
+        for screen in NSScreen.screens {
+            let bounds = screen.frame
+            let work = screen.visibleFrame
+            guard bounds.insetBy(dx: -8, dy: -8).contains(mouse),
+                  let edge = dockEdge(on: screen) else { continue }
+            switch edge {
+            case .bottom where mouse.y <= work.minY + 12 || abs(frame.minY + 18 - work.minY) <= 28:
+                return (screen, edge, (frame.midX - bounds.minX) / bounds.width)
+            case .left where mouse.x <= work.minX + 12:
+                return (screen, edge, (frame.midY - bounds.minY) / bounds.height)
+            case .right where mouse.x >= work.maxX - 12:
+                return (screen, edge, (frame.midY - bounds.minY) / bounds.height)
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private func placeOnDock(_ screen: NSScreen, edge: DockEdge, fraction: CGFloat) {
+        let bounds = screen.frame
+        let work = screen.visibleFrame
+        let x: CGFloat
+        let y: CGFloat
+        switch edge {
+        case .bottom:
+            x = min(max(bounds.minX + bounds.width * fraction - size / 2, work.minX),
+                    max(work.minX, work.maxX - size))
+            y = work.minY - size * 0.292
+        case .left, .right:
+            x = edge == .left ? work.minX - size * 0.09 : work.maxX - size * 0.91
+            y = min(max(bounds.minY + bounds.height * fraction - size / 2, work.minY),
+                    max(work.minY, work.maxY - size))
+        }
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        pet.perched = true
     }
 
     private func placeOnWindow(_ rect: NSRect, relativeX: CGFloat) -> Bool {
@@ -784,6 +899,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         pet.image = poses[animation]?[frame]
         pet.tail = nil
         pet.expression = nil
+        pet.sleepElapsed = nil
         pet.hatBakedIn = pose == "wiggle" || pose == "wiggle-santa"
         pet.usesEatingHat = pose == "chew"
         pet.hatAngle = 0
@@ -792,6 +908,10 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         pet.headWidth = 0.40
         pet.facesLeft = true
         switch pose {
+        case "sleep":
+            pet.eyes = []
+            pet.headTop = CGPoint(x: 0.34, y: 0.57)
+            pet.headWidth = 0.30
         case "belly":
             pet.eyes = []
             pet.tail = bellyTail
@@ -852,6 +972,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     private func render(_ next: Motion, distance: CGFloat, facesLeft: Bool = true) {
         pet.tail = nil
         pet.expression = nil
+        pet.sleepElapsed = nil
         pet.hatBakedIn = false
         pet.usesEatingHat = false
         if motion != next {
