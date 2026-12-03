@@ -161,11 +161,36 @@ final class FoodView: NSView {
     }
 }
 
+final class BallView: NSView {
+    var image: NSImage?
+    var onTap: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func draw(_ dirtyRect: NSRect) { image?.draw(in: bounds) }
+    override func mouseUp(with event: NSEvent) { onTap?() }
+}
+
 final class DesktopPet: NSObject, NSApplicationDelegate {
     enum Motion: String, CaseIterable {
         case idle, walk, run
     }
 
+    private enum BallMode { case solo, player }
+    private var ballMode: BallMode?
+    private var ballPanel: NSPanel?
+    private var ballView: BallView?
+    private var ballPoint = NSPoint.zero
+    private var ballFrom = NSPoint.zero
+    private var ballTo = NSPoint.zero
+    private var ballStarted = 0.0
+    private var returnSince: Double?
+    private var ballLeg = 0
+    private var ballDirection: CGFloat = -1
+    private var ballFloor: CGFloat = 0
+    private var ballTurns: CGFloat = 0
+    private var dragStarted = 0.0
+    private var landingSince: Double?
+    private var landingX: CGFloat = 0
     private let size: CGFloat = 152
     private lazy var pet = PetView(frame: NSRect(x: 0, y: 0, width: size, height: size))
     private var panel: NSPanel!
@@ -222,10 +247,11 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         for mode in Motion.allCases {
             frames[mode] = loadFrames(mode.rawValue, count: mode == .run ? 6 : 12)
         }
-        let poseCounts = ["chew": 8, "chew-tail": 8, "perch-wag": 8, "lift": 8,
-                          "happy": 8, "sleep": 24, "belly": 16, "pendulum-perch": 8, "wiggle": 27, "wiggle-santa": 27]
+        let poseCounts = ["chew": 8, "chew-tail": 8, "perch-wag": 8,
+                          "happy": 8, "sleep": 24, "belly": 16, "pendulum-perch": 8, "wiggle": 27, "wiggle-santa": 27,
+                          "swing": 6, "stagger": 12, "nudge": 16, "kick": 9, "return-ball": 5, "ball": 32]
         for (name, count) in poseCounts { poses[name] = loadFrames(name, count: count) }
-        for name in ["idle", "lift", "happy"] {
+        for name in ["idle", "happy"] {
             if let body = loadImage("pendulum-\(name)-body"),
                let tail = loadImage("pendulum-\(name)-tail") {
                 poses["pendulum-" + name] = [body, tail]
@@ -244,7 +270,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
               yawnExpression != nil, sadExpression != nil, perchedSadExpression != nil,
               frames.allSatisfy({ $0.value.count == ($0.key == .run ? 6 : 12) }),
               poseCounts.allSatisfy({ poses[$0.key]?.count == $0.value }),
-              ["idle", "lift", "happy"].allSatisfy({ poses["pendulum-" + $0]?.count == 2 }) else {
+              ["idle", "happy"].allSatisfy({ poses["pendulum-" + $0]?.count == 2 }) else {
             let alert = NSAlert()
             alert.messageText = "找不到完整的小狗动画"
             alert.informativeText = "请重新解压或构建应用。"
@@ -296,6 +322,9 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         for (title, action, key) in [
             ("暂停散步", #selector(togglePause(_:)), "p"),
             ("圣诞帽", #selector(toggleOutfit(_:)), ""),
+            ("自己玩球", #selector(startSoloBall(_:)), ""),
+            ("和玩家玩球", #selector(startPlayerBall(_:)), ""),
+            ("结束玩球", #selector(stopBallFromMenu(_:)), ""),
             ("喂狗粮", #selector(feed(_:)), "f"),
             ("隐藏小狗", #selector(toggleVisibility(_:)), "h"),
             ("回到屏幕右下角", #selector(resetFromMenu(_:)), ""),
@@ -328,7 +357,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         bellySince = nil
         bellyUntil = 0
         recordInteraction(at: ProcessInfo.processInfo.systemUptime)
-        if hidden { clearFood() }
+        if hidden { clearFood(); stopBall(); landingSince = nil }
         commandedWalkUntil = 0
         runUntil = 0
         pendingClick = nil
@@ -343,6 +372,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     }
 
     @objc private func feed(_ sender: Any?) {
+        stopBall()
         if hidden, let item = status.menu?.items.first(where: { $0.action == #selector(toggleVisibility(_:)) }) {
             toggleVisibility(item)
         }
@@ -425,6 +455,8 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
 
     private func resetPosition() {
         guard let screen = visibleFrame else { return }
+        stopBall()
+        landingSince = nil
         let x = max(screen.minX, screen.maxX - size - 22)
         panel.setFrameOrigin(NSPoint(x: x, y: screen.minY - 7))
         releasePerch()
@@ -449,6 +481,24 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let dt = min(now - lastUpdate, 0.07)
         lastUpdate = now
         guard !hidden, let screen = visibleFrame else { return }
+        if let mode = ballMode, press == nil {
+            panel.ignoresMouseEvents = !interactiveArea.contains(NSEvent.mouseLocation)
+            updateBall(mode, at: now, dt: dt, screen: screen)
+            return
+        }
+        if let started = landingSince, press == nil {
+            let elapsed = now - started
+            let index = Int(elapsed * 6)
+            if index < 12 {
+                let offsets: [CGFloat] = [0, -4, -8, -12, -15, -18, -15, -12, -9, -6, -3, 0]
+                let x = min(max(landingX + offsets[index], screen.minX), max(screen.minX, screen.maxX - size))
+                panel.setFrameOrigin(NSPoint(x: x, y: panel.frame.minY))
+                show("stagger", frame: index)
+                panel.ignoresMouseEvents = !interactiveArea.contains(NSEvent.mouseLocation)
+                return
+            }
+            landingSince = nil
+        }
         if let target = perchedWindow, press == nil, now >= nextWindowCheck {
             nextWindowCheck = now + 0.12
             let window = desktopWindows().first { $0.number == target.number }
@@ -499,7 +549,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         if interacting { stopWalking(at: now) }
 
         if press != nil {
-            if moved { show("lift", frame: tailFrame) }
+            if moved { showSwing(at: now) }
             else if pet.perched { show("perch-wag", frame: tailFrame) }
             else { render(.idle, distance: 0) }
             return
@@ -740,6 +790,8 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
     }
 
     private func startDrag() {
+        stopBall()
+        landingSince = nil
         press = (NSEvent.mouseLocation, panel.frame.origin)
         moved = false
         stopWalking(at: ProcessInfo.processInfo.systemUptime)
@@ -751,7 +803,11 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let dx = mouse.x - press.mouse.x
         let dy = mouse.y - press.mouse.y
         guard moved || hypot(dx, dy) >= 4 else { return }
-        if !moved { recordInteraction(at: ProcessInfo.processInfo.systemUptime) }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !moved {
+            dragStarted = now
+            recordInteraction(at: now)
+        }
         moved = true
         pendingClick = nil
         runUntil = 0
@@ -763,7 +819,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         bellyUntil = 0
         releasePerch()
         panel.setFrameOrigin(NSPoint(x: press.origin.x + dx, y: press.origin.y + dy))
-        show("lift", frame: tailFrame)
+        showSwing(at: now)
     }
 
     private func finishDrag(clickCount: Int) {
@@ -804,6 +860,9 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             panel.setFrameOrigin(NSPoint(
                 x: min(max(frame.minX, screen.minX), max(screen.minX, screen.maxX - size)),
                 y: min(max(frame.minY, screen.minY), max(screen.minY, screen.maxY - size))))
+            landingX = panel.frame.minX
+            landingSince = now
+            show("stagger", frame: 0)
         }
     }
 
@@ -908,6 +967,12 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         pet.headWidth = 0.40
         pet.facesLeft = true
         switch pose {
+        case "swing", "stagger", "nudge", "kick", "return-ball":
+            pet.eyes = []
+            if let anchors = newHatAnchors[pose] {
+                pet.headTop = anchors[frame]
+                pet.headWidth = newHatWidths[pose] ?? 0.36
+            }
         case "sleep":
             pet.eyes = []
             pet.headTop = CGPoint(x: 0.34, y: 0.57)
@@ -944,9 +1009,6 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
                 pet.tail = poses["chew-tail"]?[wagFrame]
                 pet.tailAngle = 0
             }
-        case "lift":
-            if activeWag { usePendulum("lift", x: 279, y: 317) }
-            pet.eyes = [NSPoint(x: 0.407, y: 0.320), NSPoint(x: 0.541, y: 0.319)]
         case "happy":
             pet.headTop = CGPoint(x: 0.445, y: 0.185)
             if activeWag { usePendulum("happy", x: 288, y: 348) }
@@ -1010,6 +1072,181 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             pet.headTop = CGPoint(x: 0.31, y: 0.30)
         }
         pet.needsDisplay = true
+    }
+
+    @objc private func startSoloBall(_ sender: Any?) { startBall(.solo) }
+    @objc private func startPlayerBall(_ sender: Any?) { startBall(.player) }
+    @objc private func stopBallFromMenu(_ sender: Any?) { stopBall() }
+
+    private func startBall(_ mode: BallMode) {
+        guard !hidden, press == nil, let screen = visibleFrame else { return }
+        stopBall()
+        clearFood()
+        releasePerchForGesture()
+        let now = ProcessInfo.processInfo.systemUptime
+        recordInteraction(at: now)
+        stopWalking(at: now)
+        pendingClick = nil
+        runUntil = 0
+        commandedWalkUntil = 0
+        feedingSince = nil
+        wiggleSince = nil
+        bellySince = nil
+        bellyUntil = 0
+        happyUntil = 0
+        landingSince = nil
+        ballMode = mode
+        ballStarted = now
+        ballLeg = 0
+        returnSince = nil
+        ballTurns = 0
+        ballDirection = panel.frame.midX > screen.midX ? -1 : 1
+        ballFloor = min(max(panel.frame.minY + 20, screen.minY + 20), screen.maxY - 140)
+        panel.setFrameOrigin(NSPoint(x: panel.frame.minX, y: ballFloor - 20))
+        let view = BallView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+        view.onTap = { [weak self] in self?.throwBall() }
+        let window = NSPanel(contentRect: view.frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        window.contentView = view
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.hidesOnDeactivate = false
+        window.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
+        window.collectionBehavior = panel.collectionBehavior
+        window.ignoresMouseEvents = mode == .solo
+        ballPanel = window
+        ballView = view
+        ballPoint = NSPoint(x: min(max(panel.frame.midX + ballDirection * 69, screen.minX + 15),
+                                   screen.maxX - 15), y: ballFloor + 13)
+        drawBall(at: ballPoint)
+        window.orderFrontRegardless()
+    }
+
+    private func stopBall() {
+        ballMode = nil
+        returnSince = nil
+        ballPanel?.orderOut(nil)
+        ballPanel = nil
+        ballView = nil
+        stopWalking(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func throwBall() {
+        guard ballMode == .player, returnSince == nil, let screen = visibleFrame else { return }
+        ballFrom = ballPoint
+        let petOnRight = panel.frame.midX >= ballPoint.x
+        ballDirection = petOnRight ? -1 : 1
+        let travel: CGFloat = 120 + CGFloat(ballLeg % 3) * 35
+        let x = min(max(ballPoint.x - ballDirection * travel, screen.minX + 48), screen.maxX - 48)
+        ballTo = NSPoint(x: x, y: ballFloor + 67)
+        returnSince = ProcessInfo.processInfo.systemUptime
+        ballPanel?.ignoresMouseEvents = true
+    }
+
+    private func drawBall(at point: NSPoint) {
+        let sprites = poses["ball"] ?? []
+        guard !sprites.isEmpty else { return }
+        let index = Int((ballTurns * 32).rounded(.down)) % 32
+        ballView?.image = sprites[(index + 32) % 32]
+        ballView?.needsDisplay = true
+        ballPanel?.setFrameOrigin(NSPoint(x: point.x - 15, y: point.y - 15))
+        ballPoint = point
+    }
+
+    private func updateBall(_ mode: BallMode, at now: Double, dt: Double, screen: NSRect) {
+        if mode == .solo {
+            let isKick = Int((now - ballStarted) / 2.6) % 2 == 1
+            let velocity: CGFloat = isKick ? 175 : 80
+            let left = screen.minX + 9
+            let right = max(left, screen.maxX - size - 9)
+            if (ballDirection < 0 && panel.frame.minX <= left) ||
+                (ballDirection > 0 && panel.frame.minX >= right) { ballDirection *= -1 }
+            let distance = move(by: ballDirection * velocity * CGFloat(dt), within: screen)
+            ballTurns += ballDirection * distance / (2 * .pi * 13)
+            let elapsed = now - ballStarted
+            let pose = isKick ? "kick" : "nudge"
+            let count = poses[pose]?.count ?? 1
+            showBallPose(pose, frame: Int(elapsed * (isKick ? 23 : 25)) % count,
+                         facesLeft: ballDirection < 0)
+            let hop: CGFloat = isKick ? CGFloat(abs(sin(elapsed * 8))) * 21 : 0
+            let x = min(max(panel.frame.midX + ballDirection * 67, screen.minX + 15), screen.maxX - 15)
+            drawBall(at: NSPoint(x: x, y: ballFloor + 13 + hop))
+            return
+        }
+        guard let start = returnSince else {
+            render(.idle, distance: 0)
+            return
+        }
+        let elapsed = now - start
+        let duration = 0.72
+        let returning = elapsed >= duration
+        let progress = min(1, (returning ? elapsed - duration : elapsed) / duration)
+        let fraction = CGFloat(progress)
+        let from = returning ? ballTo : ballFrom
+        let to = returning ? ballFrom : ballTo
+        ballTurns += (returning ? ballDirection : -ballDirection) * CGFloat(dt) * 1.5
+        drawBall(at: NSPoint(x: from.x + (to.x - from.x) * fraction,
+                            y: from.y + (to.y - from.y) * fraction + sin(.pi * fraction) * 52))
+        if returning {
+            showBallPose("return-ball", frame: min(4, Int((elapsed - duration) * 12)),
+                         facesLeft: ballDirection < 0)
+        } else {
+            let target = ballTo.x - ballDirection * 44
+            let dx = target - panel.frame.midX
+            let travelled = move(by: min(max(dx, -CGFloat(dt) * 390), CGFloat(dt) * 390), within: screen)
+            showBallPose("kick", frame: Int(elapsed * 23) % 9,
+                         facesLeft: travelled > 0.5 ? dx < 0 : ballDirection < 0)
+        }
+        if elapsed >= duration * 2 {
+            returnSince = nil
+            ballLeg += 1
+            ballPanel?.ignoresMouseEvents = false
+        }
+    }
+
+    private let newHatWidths: [String: CGFloat] = ["swing": 0.35, "stagger": 0.32, "nudge": 0.36,
+                                                    "kick": 0.37, "return-ball": 0.36]
+    private let newHatAnchors: [String: [CGPoint]] = [
+        "swing": [
+            CGPoint(x: 0.4583, y: 0.2167), CGPoint(x: 0.5000, y: 0.1583), CGPoint(x: 0.5083, y: 0.1833),
+            CGPoint(x: 0.4917, y: 0.1833), CGPoint(x: 0.5000, y: 0.1583), CGPoint(x: 0.4583, y: 0.2083)
+        ],
+        "stagger": [
+            CGPoint(x: 0.3833, y: 0.2917), CGPoint(x: 0.3333, y: 0.2833), CGPoint(x: 0.3500, y: 0.2500),
+            CGPoint(x: 0.3250, y: 0.2500), CGPoint(x: 0.3417, y: 0.2667), CGPoint(x: 0.3417, y: 0.2833),
+            CGPoint(x: 0.3417, y: 0.2667), CGPoint(x: 0.6333, y: 0.2917), CGPoint(x: 0.6333, y: 0.3000),
+            CGPoint(x: 0.6583, y: 0.2667), CGPoint(x: 0.6583, y: 0.2667), CGPoint(x: 0.6833, y: 0.2667)
+        ],
+        "nudge": [
+            CGPoint(x: 0.2333, y: 0.6000), CGPoint(x: 0.2333, y: 0.5917), CGPoint(x: 0.2250, y: 0.5917),
+            CGPoint(x: 0.2250, y: 0.5833), CGPoint(x: 0.2250, y: 0.5833), CGPoint(x: 0.2250, y: 0.5833),
+            CGPoint(x: 0.2250, y: 0.5917), CGPoint(x: 0.2417, y: 0.6333), CGPoint(x: 0.2333, y: 0.6083),
+            CGPoint(x: 0.2333, y: 0.6000), CGPoint(x: 0.2250, y: 0.6000), CGPoint(x: 0.2333, y: 0.6167),
+            CGPoint(x: 0.2250, y: 0.6083), CGPoint(x: 0.2417, y: 0.6250), CGPoint(x: 0.2333, y: 0.6250),
+            CGPoint(x: 0.2333, y: 0.6167)
+        ],
+        "kick": [
+            CGPoint(x: 0.2417, y: 0.3500), CGPoint(x: 0.2417, y: 0.3500), CGPoint(x: 0.2250, y: 0.3250),
+            CGPoint(x: 0.2250, y: 0.3167), CGPoint(x: 0.2250, y: 0.2917), CGPoint(x: 0.2250, y: 0.2917),
+            CGPoint(x: 0.2333, y: 0.4250), CGPoint(x: 0.2250, y: 0.3667), CGPoint(x: 0.2250, y: 0.3667)
+        ],
+        "return-ball": [
+            CGPoint(x: 0.4000, y: 0.2167), CGPoint(x: 0.4000, y: 0.2167), CGPoint(x: 0.4000, y: 0.1750),
+            CGPoint(x: 0.4000, y: 0.2167), CGPoint(x: 0.4000, y: 0.2167)
+        ]
+    ]
+
+    private func showBallPose(_ pose: String, frame: Int, facesLeft: Bool) {
+        show(pose, frame: frame)
+        pet.facesLeft = facesLeft
+    }
+
+    private func showSwing(at now: Double) {
+        let frames = [0, 1, 5, 4, 1, 2, 3, 2]
+        let elapsed = max(0, now - dragStarted)
+        let index = Int(elapsed * 15) % frames.count
+        show("swing", frame: frames[index])
     }
 
     func applicationWillTerminate(_ notification: Notification) {
