@@ -328,9 +328,6 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         for (title, action, key) in [
             ("暂停散步", #selector(togglePause(_:)), "p"),
             ("圣诞帽", #selector(toggleOutfit(_:)), ""),
-            ("自己玩球", #selector(startSoloBall(_:)), ""),
-            ("和玩家玩球", #selector(startPlayerBall(_:)), ""),
-            ("结束玩球", #selector(stopBallFromMenu(_:)), ""),
             ("喂狗粮", #selector(feed(_:)), "f"),
             ("隐藏小狗", #selector(toggleVisibility(_:)), "h"),
             ("回到屏幕右下角", #selector(resetFromMenu(_:)), ""),
