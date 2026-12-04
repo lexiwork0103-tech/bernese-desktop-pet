@@ -12,7 +12,6 @@ final class PetView: NSView {
     var eatingHat: NSImage?
     var usesEatingHat = false
     var hatAngle: CGFloat = 0
-    var centersWalkingHat = false
     var tailPivot = CGPoint.zero
     var tailAngle: CGFloat = 0
     var suspensionAngle: CGFloat = 0
@@ -128,7 +127,7 @@ final class PetView: NSView {
         let height = width * sprite.size.height / sprite.size.width
         // The brim is left of center in the source art because the pom-pom extends right.
         let brimCenter: CGFloat = usesEatingHat ? 0.43 : 0.40
-        let brimHeight: CGFloat = centersWalkingHat ? 0.31 : 0.18
+        let brimHeight: CGFloat = usesEatingHat ? 0.07 : 0.21
         let anchor = CGPoint(x: rect.minX + headTop.x * rect.width,
                              y: rect.maxY - headTop.y * rect.height)
         context.saveGState()
@@ -955,35 +954,21 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         pet.hatBakedIn = pose == "wiggle" || pose == "wiggle-santa"
         pet.usesEatingHat = pose == "chew"
         pet.hatAngle = 0
-        pet.centersWalkingHat = false
-        pet.headTop = CGPoint(x: 0.474, y: 0.15)
-        pet.headWidth = 0.40
         pet.facesLeft = true
         switch pose {
         case "carried":
             pet.eyes = []
-            pet.headTop = CGPoint(x: 0.474, y: 0.215)
-            pet.headWidth = 0.36
         case "nudge", "kick", "return-ball":
             pet.eyes = []
-            if let anchors = newHatAnchors[pose] {
-                pet.headTop = anchors[frame]
-                pet.headWidth = newHatWidths[pose] ?? 0.36
-            }
         case "sleep":
             pet.eyes = []
-            pet.headTop = CGPoint(x: 0.34, y: 0.57)
-            pet.headWidth = 0.30
         case "belly":
             pet.eyes = []
             pet.tail = bellyTail
             pet.tailPivot = CGPoint(x: 337.0 / 424, y: 327.0 / 424)
             pet.tailAngle = pendulumAngle
-            pet.headTop = CGPoint(x: 0.255, y: 0.56)
-            pet.headWidth = 0.32
             pet.hatAngle = .pi / 12
         case "perch-wag":
-            pet.headTop = CGPoint(x: 0.267, y: 0.22)
             pet.hatAngle = -.pi / 18
             if ProcessInfo.processInfo.systemUptime < happyUntil {
                 pet.expression = perchSmile
@@ -996,7 +981,6 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
             }
         case "chew":
             let headOffset = chewHeadOffsets[frame] / 424
-            pet.headTop = CGPoint(x: 0.451, y: 0.361 + headOffset)
             pet.eyes = [NSPoint(x: 0.372, y: 0.670 + headOffset), NSPoint(x: 0.530, y: 0.670 + headOffset)]
             if activeWag {
                 pet.tail = poses["chew-tail"]?.first
@@ -1007,12 +991,12 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
                 pet.tailAngle = 0
             }
         case "happy":
-            pet.headTop = CGPoint(x: 0.445, y: 0.185)
             if activeWag { usePendulum("happy", x: 288, y: 348) }
             pet.eyes = []
         default:
             pet.eyes = []
         }
+        positionHat(for: animation, frame: frame)
         pet.needsDisplay = true
     }
 
@@ -1046,17 +1030,12 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let index = Int((motion == .idle ? tailPhase : phase) * Double(count))
         pet.image = frames[motion]?[min(count - 1, index)]
         if motion == .idle && tailEnergy > 0.5 { usePendulum("idle", x: 288, y: 348) }
-        pet.headTop = CGPoint(x: 0.445, y: 0.185)
-        pet.headWidth = 0.41
         pet.hatAngle = motion == .idle ? 0 : -.pi / 18
-        pet.centersWalkingHat = motion == .walk
         pet.facesLeft = motion == .idle || facesLeft
         pet.eyes = motion == .idle
             ? [NSPoint(x: 0.376, y: 0.373), NSPoint(x: 0.515, y: 0.373)]
             : [NSPoint(x: 0.240, y: 0.317), NSPoint(x: 0.375, y: 0.341)]
-        if motion == .walk {
-            pet.headTop = CGPoint(x: (pet.eyes[0].x + pet.eyes[1].x) / 2, y: 0.186)
-        } else if motion == .idle {
+        if motion == .idle {
             if yawnSince != nil {
                 pet.expression = yawnExpression
                 pet.eyes = []
@@ -1067,8 +1046,8 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         }
         if motion == .run {
             pet.eyes = []
-            pet.headTop = CGPoint(x: 0.31, y: 0.30)
         }
+        positionHat(for: motion.rawValue, frame: min(count - 1, index))
         pet.needsDisplay = true
     }
 
@@ -1115,7 +1094,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         ballPanel = window
         ballView = view
         ballPoint = NSPoint(x: min(max(panel.frame.midX + ballDirection * 69, screen.minX + 15),
-                                   screen.maxX - 15), y: ballFloor + 13)
+                                   screen.maxX - 15), y: ballFloor + 15)
         drawBall(at: ballPoint)
         window.orderFrontRegardless()
     }
@@ -1185,7 +1164,7 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let progress = min(1, (returning ? elapsed - duration : elapsed) / duration)
         let fraction = CGFloat(progress)
         let from = returning ? ballTo : ballFrom
-        let to = returning ? ballFrom : ballTo
+        let to = returning ? NSPoint(x: ballFrom.x, y: ballFloor + 15) : ballTo
         ballTurns += (returning ? ballDirection : -ballDirection) * CGFloat(dt) * 1.5
         drawBall(at: NSPoint(x: from.x + (to.x - from.x) * fraction,
                             y: from.y + (to.y - from.y) * fraction + sin(.pi * fraction) * 52))
@@ -1213,29 +1192,57 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         }
     }
 
-    private let newHatWidths: [String: CGFloat] = ["nudge": 0.36,
-                                                    "kick": 0.37, "return-ball": 0.36]
-    private let newHatAnchors: [String: [CGPoint]] = [
-        "nudge": [
-            CGPoint(x: 0.2333, y: 0.6000), CGPoint(x: 0.2333, y: 0.5917), CGPoint(x: 0.2250, y: 0.5917),
-            CGPoint(x: 0.2250, y: 0.5833), CGPoint(x: 0.2250, y: 0.5833), CGPoint(x: 0.2250, y: 0.5833),
-            CGPoint(x: 0.2250, y: 0.5917), CGPoint(x: 0.2417, y: 0.6333), CGPoint(x: 0.2333, y: 0.6083),
-            CGPoint(x: 0.2333, y: 0.6000), CGPoint(x: 0.2250, y: 0.6000), CGPoint(x: 0.2333, y: 0.6167),
-            CGPoint(x: 0.2250, y: 0.6083), CGPoint(x: 0.2417, y: 0.6250), CGPoint(x: 0.2333, y: 0.6250),
-            CGPoint(x: 0.2333, y: 0.6167)
-        ],
-        // The brim follows the white blaze between the eyes in each running pose.
-        "kick": [
-            CGPoint(x: 0.1944, y: 0.365), CGPoint(x: 0.1944, y: 0.360), CGPoint(x: 0.1833, y: 0.330),
-            CGPoint(x: 0.1833, y: 0.325), CGPoint(x: 0.1778, y: 0.302), CGPoint(x: 0.1778, y: 0.300),
-            CGPoint(x: 0.1889, y: 0.438), CGPoint(x: 0.1833, y: 0.378), CGPoint(x: 0.1833, y: 0.378)
-        ],
-        "return-ball": [
-            CGPoint(x: 0.4000, y: 0.2167), CGPoint(x: 0.4000, y: 0.2167), CGPoint(x: 0.4000, y: 0.1750),
-            CGPoint(x: 0.4000, y: 0.2167), CGPoint(x: 0.4000, y: 0.2167)
-        ]
+    // Landmarks measured on the source frames, in normalized image coordinates.
+    private let hatLandmarks: [String: [CGPoint]] = [
+        "idle": [CGPoint(x: 0.4447, y: 0.2563)],
+        "walk": [CGPoint(x: 0.3190, y: 0.2127)],
+        "run": [CGPoint(x: 0.3111, y: 0.2528), CGPoint(x: 0.3097, y: 0.2528), CGPoint(x: 0.3079, y: 0.2528),
+            CGPoint(x: 0.3117, y: 0.2504), CGPoint(x: 0.3099, y: 0.2386), CGPoint(x: 0.3182, y: 0.2457)],
+        "kick": [CGPoint(x: 0.2545, y: 0.3660), CGPoint(x: 0.2503, y: 0.3636), CGPoint(x: 0.2239, y: 0.3412),
+            CGPoint(x: 0.2258, y: 0.3341), CGPoint(x: 0.2318, y: 0.3105), CGPoint(x: 0.2310, y: 0.3011),
+            CGPoint(x: 0.2578, y: 0.4308), CGPoint(x: 0.2596, y: 0.3931), CGPoint(x: 0.2403, y: 0.3837)],
+        "nudge": [CGPoint(x: 0.1945, y: 0.6266), CGPoint(x: 0.1934, y: 0.6289), CGPoint(x: 0.1928, y: 0.6301),
+            CGPoint(x: 0.1926, y: 0.6254), CGPoint(x: 0.1919, y: 0.6160), CGPoint(x: 0.1914, y: 0.6172),
+            CGPoint(x: 0.1903, y: 0.6207), CGPoint(x: 0.1837, y: 0.6490), CGPoint(x: 0.1890, y: 0.6136),
+            CGPoint(x: 0.1888, y: 0.6148), CGPoint(x: 0.1888, y: 0.6148), CGPoint(x: 0.1888, y: 0.6148),
+            CGPoint(x: 0.1928, y: 0.6065), CGPoint(x: 0.1944, y: 0.6030), CGPoint(x: 0.1944, y: 0.6030),
+            CGPoint(x: 0.1885, y: 0.6242)],
+        "return-ball": [CGPoint(x: 0.4460, y: 0.1867), CGPoint(x: 0.4460, y: 0.1867), CGPoint(x: 0.4159, y: 0.1520),
+            CGPoint(x: 0.4460, y: 0.1867), CGPoint(x: 0.4460, y: 0.1867)],
+        "carried": [CGPoint(x: 0.4747, y: 0.2103)],
+        "happy": [CGPoint(x: 0.4454, y: 0.2705)],
+        "belly": [CGPoint(x: 0.2550, y: 0.5600)],
+        "sleep": [CGPoint(x: 0.3600, y: 0.6390)],
+        "chew": [CGPoint(x: 0.4513, y: 0.5134), CGPoint(x: 0.4512, y: 0.5157), CGPoint(x: 0.4512, y: 0.5205),
+            CGPoint(x: 0.4512, y: 0.5263), CGPoint(x: 0.4513, y: 0.5287), CGPoint(x: 0.4512, y: 0.5263),
+            CGPoint(x: 0.4512, y: 0.5205), CGPoint(x: 0.4512, y: 0.5157)],
+        "perch-wag": [CGPoint(x: 0.2743, y: 0.1955)],
+        "pendulum-perch": [CGPoint(x: 0.2743, y: 0.1955)],
     ]
 
+    private let hatWidths: [String: CGFloat] = [
+        "idle": 0.41,
+        "walk": 0.41,
+        "run": 0.40,
+        "kick": 0.37,
+        "nudge": 0.36,
+        "return-ball": 0.29,
+        "carried": 0.36,
+        "happy": 0.40,
+        "belly": 0.32,
+        "sleep": 0.32,
+        "chew": 0.40,
+        "perch-wag": 0.40,
+        "pendulum-perch": 0.40,
+    ]
+
+
+    private func positionHat(for animation: String, frame: Int) {
+        guard let landmarks = hatLandmarks[animation],
+              let width = hatWidths[animation] else { return }
+        pet.headTop = landmarks[min(frame, landmarks.count - 1)]
+        pet.headWidth = width
+    }
     private func showBallPose(_ pose: String, frame: Int, facesLeft: Bool) {
         show(pose, frame: frame)
         pet.facesLeft = facesLeft
