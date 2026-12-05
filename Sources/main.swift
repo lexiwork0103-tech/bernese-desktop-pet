@@ -3,6 +3,14 @@ import CoreGraphics
 
 final class PetView: NSView {
     var image: NSImage?
+    var huskyImages: [ObjectIdentifier: NSImage] = [:]
+    var usesHusky = false
+
+    private func skinImage(_ original: NSImage) -> NSImage {
+        guard usesHusky else { return original }
+        return huskyImages[ObjectIdentifier(original)] ?? original
+    }
+
     var sleepElapsed: Double?
     var facesLeft = true
     var gaze = NSPoint.zero
@@ -68,11 +76,11 @@ final class PetView: NSView {
             context.translateBy(x: pivot.x, y: pivot.y)
             context.rotate(by: tailAngle)
             context.translateBy(x: -pivot.x, y: -pivot.y)
-            tail.draw(in: rect)
+            skinImage(tail).draw(in: rect)
             context.restoreGState()
         }
-        image.draw(in: rect)
-        expression?.draw(in: rect)
+        skinImage(image).draw(in: rect)
+        if let expression { skinImage(expression).draw(in: rect) }
         if let context = NSGraphicsContext.current?.cgContext {
             for eye in eyes {
                 drawPupil(at: eye, in: rect, context: context)
@@ -111,7 +119,10 @@ final class PetView: NSView {
         context.fill(aperture)
         let dx = gaze.x * (facesLeft ? 1 : -1)
         let iris = aperture.insetBy(dx: 0.55, dy: 0.45).offsetBy(dx: dx * 1.75, dy: gaze.y * 1.65)
-        NSColor(calibratedRed: 0.27, green: 0.15, blue: 0.09, alpha: 1).setFill()
+        let irisColor = usesHusky
+            ? NSColor(calibratedRed: 0.18, green: 0.49, blue: 0.74, alpha: 1)
+            : NSColor(calibratedRed: 0.27, green: 0.15, blue: 0.09, alpha: 1)
+        irisColor.setFill()
         context.fillEllipse(in: iris)
         NSColor(calibratedRed: 0.13, green: 0.075, blue: 0.055, alpha: 1).setFill()
         context.fillEllipse(in: iris.insetBy(dx: 1.1, dy: 0.95))
@@ -313,8 +324,21 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         timer = animationTimer
     }
 
+    private var hasCompleteHuskySkin = true
+
     private func loadImage(_ name: String) -> NSImage? {
-        Bundle.main.url(forResource: name, withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        let isShared = name.hasPrefix("ball-") || name.hasPrefix("santa-hat") || name == "food-bowl"
+        if !isShared {
+            if let variantURL = Bundle.main.url(forResource: "husky-" + name, withExtension: "png"),
+               let variant = NSImage(contentsOf: variantURL) {
+                pet.huskyImages[ObjectIdentifier(image)] = variant
+            } else {
+                hasCompleteHuskySkin = false
+            }
+        }
+        return image
     }
 
     private func loadFrames(_ name: String, count: Int) -> [NSImage] {
@@ -351,7 +375,28 @@ final class DesktopPet: NSObject, NSApplicationDelegate {
         let ballItem = NSMenuItem(title: "玩球", action: nil, keyEquivalent: "")
         ballItem.submenu = ballMenu
         menu.insertItem(ballItem, at: 2)
+        let skinMenu = NSMenu(title: "换皮肤")
+        skinMenu.autoenablesItems = false
+        for (index, title) in ["伯恩山", "哈士奇", "吉娃娃", "暹罗猫", "蓝白"].enumerated() {
+            let item = NSMenuItem(title: title, action: #selector(selectSkin(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = index == 0 ? .on : .off
+            item.isEnabled = index == 0 || (index == 1 && hasCompleteHuskySkin)
+            skinMenu.addItem(item)
+        }
+        let skinItem = NSMenuItem(title: "换皮肤", action: nil, keyEquivalent: "")
+        skinItem.submenu = skinMenu
+        menu.insertItem(skinItem, at: 3)
         status.menu = menu
+    }
+
+    @objc private func selectSkin(_ item: NSMenuItem) {
+        pet.usesHusky = item.tag == 1
+        for option in item.menu?.items ?? [] {
+            option.state = option === item ? .on : .off
+        }
+        pet.needsDisplay = true
     }
 
     @objc private func toggleOutfit(_ item: NSMenuItem) {
